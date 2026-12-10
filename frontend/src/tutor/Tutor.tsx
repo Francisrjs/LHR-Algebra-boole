@@ -132,18 +132,22 @@ export default function Tutor() {
   const routhOnly = attempt?.route === "routh";
   const reduction = block && attempt?.route === "reduccion" ? blockReductions[block.id] : undefined;
   const steps =
-    (routhOnly
+    (bode
+      ? attempt?.bodeAdvanced ? [...bode.steps, ...bode.advancedSteps] : bode.steps
+      : routhOnly
       ? locus?.routh.steps
       : attempt?.route === "visual"
         ? block?.alternate?.steps
         : reduction?.steps ?? locus?.steps ?? exercise?.steps) ?? [];
   const step = attempt && steps[attempt.step];
+  const bodeStage = step && bode?.stages[attempt.step];
+  const advancedStage = !!bode && attempt?.bodeAdvanced && attempt.step >= bode.steps.length;
   const showingAnswer = !!step && attempt?.revealedStep === step.id;
   const exam = attempt?.mode === "Examen";
   const last = attempt?.log.at(-1);
   const wrong = !exam && last?.outcome === "wrong" && last.step === attempt?.step && last.response === attempt?.draft;
   const axis =
-    attempt?.axis ?? (step && /fase/i.test(step.concept) ? "phase" : "mag");
+    attempt?.axis ?? bodeStage?.phase ?? "mag";
 
   useEffect(() => {
     function shortcut(event: KeyboardEvent) {
@@ -207,15 +211,17 @@ export default function Tutor() {
     repeat = false,
   ) {
     const current = latest.current;
+    const isBode = bodeExercises.some((exercise) => exercise.id === id);
     const previous = repeat
       ? undefined
       : current.attempts
           .filter(
             (a) =>
-              a.exercise === id && a.mode === selectedMode && a.route === route,
+              a.exercise === id && a.mode === selectedMode && a.route === route &&
+              (!isBode || a.bodeFlow === 2),
           )
           .at(-1);
-    open(previous ?? { ...start(id, selectedMode), route });
+    open(previous ?? { ...start(id, selectedMode), route, bodeFlow: isBode ? 2 : undefined });
   }
   function revealAnswer() {
     if (attempt && step && !exam) change({ ...attempt, revealedStep: step.id });
@@ -240,15 +246,8 @@ export default function Tutor() {
       setPast(null);
       setPicked(undefined);
       setDiagramIndex(undefined);
-      const nextStep = steps[next.step];
-      if (bode && nextStep) {
-        next.axis =
-          /fase/i.test(nextStep.concept) || nextStep.prompt.includes("−180°")
-            ? "phase"
-            : nextStep.pick === "frequency"
-              ? "mag"
-              : next.axis;
-      }
+      const nextStage = bode?.stages[next.step];
+      if (nextStage && next.step < steps.length) next.axis = nextStage.phase;
     }
     change(next);
     if (next.step === current.step) responseField.current?.focus();
@@ -359,6 +358,32 @@ export default function Tutor() {
     );
   }
 
+  // Old attempts were saved by question index. Keep their history without grading it against a different sequence.
+  if (bode && attempt.bodeFlow !== 2) {
+    return (
+      <main className="tutor">
+        <header className="tutor-title">
+          <button onClick={() => update({ ...latest.current, selected: null })}>← Índice</button>
+          <h1>{exercise.id} · Intento anterior</h1>
+          <p>Este intento corresponde al recorrido anterior del tutor de Bode.</p>
+          <button className="tutor-confirm" onClick={() => select(exercise.id, attempt.mode)}>
+            Abrir el recorrido actualizado
+          </button>
+        </header>
+        <section className="tutor-card" aria-label="Respuestas guardadas">
+          <h2>Respuestas guardadas</h2>
+          {attempt.log.length ? (
+            <ol>
+              {attempt.log.map((entry, index) => (
+                <li key={index}>Paso {entry.step + 1} · {entry.response}</li>
+              ))}
+            </ol>
+          ) : <p>Este intento todavía no tiene respuestas.</p>}
+        </section>
+      </main>
+    );
+  }
+
   const reviewIndex =
     past ?? (last && last.step < attempt.step ? last.step : null);
   const reviewStep =
@@ -369,11 +394,7 @@ export default function Tutor() {
         : steps[reviewIndex];
   const progress = exam && !attempt.complete ? 0 : attempt.step;
   const allowPick = !!step?.pick && !attempt.complete && !exam && !showingAnswer;
-  const targetAxis =
-    step?.concept === "Transición de fase" ||
-    (step?.prompt.includes("encuentro") && step.prompt.includes("−180°"))
-      ? "phase"
-      : "mag";
+  const targetAxis = bodeStage?.phase ?? "mag";
   const choices = step && options(step, attempt.mode);
   const previousStep =
     last && last.step < attempt.step ? steps[last.step] : undefined;
@@ -383,9 +404,13 @@ export default function Tutor() {
           accepts(examStep(steps, e.step, attempt.log), e.response),
         ).length
       : 0;
-  const summing = !exam && (axis === "mag"
-    ? ["Magnitud inicial", "Suma por intervalos", "Cambio de pendiente", "Continuidad"].includes(step?.concept ?? "")
-    : step?.concept === "Suma de fase");
+  const summing = (!exam || attempt.complete) && (bodeStage?.phase === axis
+    ? bodeStage.view === "suma"
+    : !!bode && (!step || bodeStage?.reading === true));
+  const stageTitle = bodeStage && (advancedStage
+    ? "Práctica avanzada · Curvas exactas"
+    : bodeStage.reading ? "Márgenes por rectas"
+    : `${bodeStage.phase === "mag" ? "Magnitud" : "Fase"} · ${bodeStage.view === "aportes" ? "Aportes individuales" : "Suma total"}`);
   const visibleSum = bode?.layers[axis]
     .filter(
       ([stage, layer]) =>
@@ -520,9 +545,13 @@ export default function Tutor() {
                 </p>
               )}
               <p className="tutor-step">
+                {stageTitle && <span className="tutor-bode-stage">{stageTitle}</span>}
                 Paso {attempt.step + 1} de {steps.length} · {step.concept}
               </p>
               <h2><TutorText value={exam ? (step.examPrompt ?? step.prompt) : step.prompt}/></h2>
+              {bodeStage?.reading && !attempt.bodeAdvanced && step.concept === "Cruces" && (
+                <p className="tutor-help">La aproximación por rectas puede desplazar cruces y generar mesetas en la fase.</p>
+              )}
               <form
                 key={step.id}
                 ref={stepForm}
@@ -632,6 +661,16 @@ export default function Tutor() {
               )}
               {exercise.note && <p>{exercise.note}</p>}
               <div className="tutor-actions">
+                {bode && !attempt.bodeAdvanced && (
+                  <button onClick={() => {
+                    setPast(null);
+                    setRetry(undefined);
+                    setSolutionOpen(false);
+                    change({ ...attempt, complete: false, bodeAdvanced: true, axis: "mag" });
+                  }}>
+                    Practicar curvas y márgenes exactos
+                  </button>
+                )}
                 <button
                   aria-pressed={attempt.review}
                   onClick={() =>
@@ -819,6 +858,7 @@ export default function Tutor() {
                   exercise={bode}
                   axis={axis}
                   progress={progress}
+                  active={!exam && bodeStage?.phase === axis ? bodeStage : undefined}
                   picked={picked}
                   onPick={
                     allowPick && axis === targetAxis ? choosePoint : undefined
@@ -827,47 +867,28 @@ export default function Tutor() {
                 {visibleSum && (
                   <details>
                     <summary>Tabla de la suma confirmada</summary>
-                    {axis === "mag" ? (
                       <table>
                         <thead>
                           <tr>
                             <th>Tramo (rad/s)</th>
-                            <th>dB/década</th>
-                            <th>dB al final</th>
+                            <th>{axis === "mag" ? "dB/década" : "°/década"}</th>
+                            <th>{axis === "mag" ? "dB al final" : "° al final"}</th>
                           </tr>
                         </thead>
                         <tbody>
                           {bode.intervals
-                            .filter((row) => row.stage < progress)
+                            .filter((row) => row.axis === axis && row.stage < progress)
                             .map((row) => (
                               <tr key={row.stage}>
                                 <td>
                                   {row.start} → {row.end}
                                 </td>
                                 <td>{row.slope}</td>
-                                <td>{row.magnitude}</td>
+                                <td>{Number(row.value.toPrecision(6))}</td>
                               </tr>
                             ))}
                         </tbody>
                       </table>
-                    ) : (
-                      <table>
-                        <thead>
-                          <tr>
-                            <th>ω (rad/s)</th>
-                            <th>°</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {visibleSum[1].points.map(([w, v]) => (
-                            <tr key={w}>
-                              <td>{w}</td>
-                              <td>{Number(v.toPrecision(5))}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    )}
                   </details>
                 )}
               </>

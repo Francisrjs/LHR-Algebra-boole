@@ -26,9 +26,9 @@ const groups = [
     [["exacto con 0 dB", "9,480"], ["exacto con −180°", "4,472"], ["analizar D+N", "Inestable"]],
     [["primer encuentro exacto con 0 dB", "0,32441"], ["sentido atraviesa", "Ascendente"],
       ["segundo encuentro exacto con 0 dB", "308,252"], ["sentido atraviesa", "Descendente"],
-      ["MG exacto", "Infinito"], ["analizar D+N", "Estable"]],
+      ["exactos hay con ±180°", "Ninguno"], ["analizar D+N", "Estable"]],
     [["exacto con 0 dB", "26,518"], ["exacto con −180°", "5,657"], ["analizar D+N", "Inestable"]],
-    [["dB aporta solo", "0"], ["fase exacta a", "90"], ["exacto con 0 dB", "3083,373"], ["MG exacto", "Infinito"], ["analizar D+N", "Estable"]],
+    [["dB aporta solo", "0"], ["fase exacta a", "90"], ["exacto con 0 dB", "3083,373"], ["exactos hay con ±180°", "Ninguno"], ["analizar D+N", "Estable"]],
   ]],
   ["Routh y LGR", [6, 6, 6, 6, 7], [
     [["ruptura real 1", "-1,8453"], ["estrictamente estable", "0 < K < 192"], ["frecuencia positiva", "sqrt(23)"]],
@@ -99,7 +99,13 @@ async function run() {
         await button("Empezar " + id).click();
         let checkpoint = 0;
         let retried = false;
-        for (let i = 0; i < 100 && !(await complete.isVisible()); i++) {
+        for (let i = 0; i < 100; i++) {
+          if (await complete.isVisible()) {
+            const advanced = button("Practicar curvas y márgenes exactos");
+            if (topic !== "Bode directo" || !(await advanced.count())) break;
+            assert.equal(await page.locator('[data-bode-trace="exact"]').count(), 0, id);
+            await advanced.click();
+          }
           const before = await step.innerText();
           const prompt = await currentPrompt.innerText();
           if (id === "P1.1" && i === 0) {
@@ -131,7 +137,7 @@ async function run() {
               await button("Magnitud").click();
               const legend = page.getByRole("list", { name: "Trazos confirmados" });
               assert.ok(await legend.getByText("Magnitud exacta", { exact: true }).isVisible());
-              assert.equal(await legend.getByText("Cruce a 7.798 rad/s", { exact: true }).count(), 0);
+              assert.equal(await page.locator(".tutor-graph title").filter({ hasText: /encuentro exacto.*7\.798/ }).count(), 0);
               await tapGraph("Magnitud en dB", 53 + (Math.log10(7.798) + 2) * 412 / 6, 117, 7.798, 0.25);
             }
             if (id === "P4.1" && checkpoint === 0) {
@@ -140,8 +146,7 @@ async function run() {
             await fill(reference[checkpoint++][1]);
             await button("Confirmar").click();
             if (id === "P3.1" && checkpoint === 1) {
-              const legend = page.getByRole("list", { name: "Trazos confirmados" });
-              assert.ok(await legend.getByText("Cruce a 7.798 rad/s", { exact: true }).isVisible());
+              assert.ok(await page.locator(".tutor-graph title").filter({ hasText: /encuentro exacto.*7\.798/ }).count());
             }
           } else {
             await button("Resolver este paso").click();
@@ -229,6 +234,22 @@ async function run() {
     await button("Abrir intento D1").click();
     assert.match(await step.innerText(), /Paso 2 .*Señales/);
     assert.equal(await field.inputValue(), "M-N");
+    await page.evaluate(() => {
+      const key = "controllab.tutor.v1";
+      const session = JSON.parse(localStorage.getItem(key));
+      session.selected = "historical-b1";
+      session.attempts.push({
+        id: session.selected, exercise: "B1", mode: "Intermedio", step: 5,
+        complete: false, review: false, hints: [], draft: "",
+        log: [{ step: 4, response: "40 dB", outcome: "correct" }],
+      });
+      localStorage.setItem(key, JSON.stringify(session));
+    });
+    await page.reload();
+    await page.getByRole("heading", { name: "B1 · Intento anterior" }).waitFor();
+    assert.ok(await page.getByText("Paso 5 · 40 dB", { exact: true }).isVisible());
+    await button("Abrir el recorrido actualizado").click();
+    assert.match(await step.innerText(), /Paso 1 .*Normalización/);
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

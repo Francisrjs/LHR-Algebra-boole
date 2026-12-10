@@ -37,6 +37,7 @@ export function numberParts(input: string, answer: Numeric) {
   const units = [
     expected,
     ...(expected === "db/década" ? ["db/dc", "db/dec", "db/decada"] : []),
+    ...(expected === "°/década" ? ["°/dec", "°/decada", "grados/década", "grados/dec"] : []),
     ...(expected === "rad/s"
       ? ["hz"]
       : expected === "°"
@@ -115,6 +116,8 @@ export type Attempt = {
   draft: string;
   axis?: "mag" | "phase";
   route?: string;
+  bodeFlow?: 2;
+  bodeAdvanced?: boolean;
 };
 type Session = { selected: string | null; attempts: Attempt[] };
 const storageKey = "controllab.tutor.v1";

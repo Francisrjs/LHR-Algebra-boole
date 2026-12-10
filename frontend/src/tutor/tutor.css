@@ -1,4 +1,4 @@
-﻿.tutor {
+.tutor {
   --tutor-gold: #f0cf84;
   --tutor-ink: #ecf0e7;
   --tutor-line: #4a6266;
@@ -207,6 +207,27 @@ body:has(.tutor-shell) {
   border-top: 2px solid;
 }
 .tutor-legend[aria-label="Trazos confirmados"] { font-size: .85rem; gap: .45rem 1rem; }
+
+.tutor-bode-stage {
+  display: block;
+  margin-bottom: .35rem;
+  color: var(--tutor-ink);
+  font-family: system-ui, sans-serif;
+  font-weight: 650;
+}
+
+.tutor-bode-active {
+  color: var(--tutor-gold);
+  font-size: .88rem;
+  margin: .5rem 0;
+}
+
+.tutor-bode-reference {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  font-size: .88rem;
+}
 
 .tutor-legend i[data-style="marker"] {
   border: 0;

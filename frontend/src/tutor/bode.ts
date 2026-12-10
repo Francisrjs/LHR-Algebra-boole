@@ -1,4 +1,4 @@
-﻿import { manualRows, manualValue } from "../bodeManual";
+import { manualRows, manualValue } from "../bodeManual";
 import type { BodeDecomposition } from "../types";
 import type { Step } from "./session";
 import type { Exercise } from "./exercise";
@@ -16,6 +16,7 @@ const factorColors = [
 export type Layer = {
   label: string;
   color: string;
+  factor?: string;
   style:
     | "factor"
     | "partial"
@@ -24,25 +25,35 @@ export type Layer = {
     | "marker"
     | "frequency"
     | "slope"
-    | "identity"
-    | "pole"
-    | "zero";
+    | "point";
   points: [number, number][];
+};
+export type BodeStage = {
+  phase: "mag" | "phase";
+  view: "aportes" | "suma";
+  factor?: string;
+  interval?: [number, number];
+  context?: string;
+  reading?: boolean;
 };
 export type BodeExercise = Exercise & {
   page: number | string;
   formula: string;
   range: [number, number];
+  phaseRange: [number, number];
   decomposition: BodeDecomposition;
   steps: Step[];
+  advancedSteps: Step[];
+  stages: BodeStage[];
   layers: { mag: [number, Layer][]; phase: [number, Layer][] };
   identified: { stage: number; label: string; color: string }[];
   intervals: {
+    axis: "mag" | "phase";
     stage: number;
     start: number;
     end: number;
     slope: number;
-    magnitude: number;
+    value: number;
   }[];
 };
 
@@ -163,7 +174,10 @@ const models: Model[] = [
       [1000, -1],
     ],
     range: [0.01, 100000],
-    interpretation: "El par de ceros suma 180° y la fase final es −270°.",
+    exactGainCrossings: [77.97108038],
+    exactPhaseCrossings: [333.16661016],
+    stability: "Estable",
+    interpretation: "El polo y el par de ceros que quiebran en 1 rad/s dejan una pendiente total de 0 dB/década hasta 10 rad/s. El cierre negativo unitario tiene sus cinco polos en el semiplano izquierdo.",
   },
   {
     id: "P3.1", page: 4, partial: partial("Tres polos simples"),
@@ -232,18 +246,20 @@ function exactValue(model: Model, omega: number) {
   return { magnitude, phase };
 }
 
-function crossings(points: [number, number][], level: number) {
-  const result: number[] = [];
-  for (let i = 0; i < points.length; i++) {
-    const [omega, value] = points[i];
-    const previous = points[i - 1];
-    if (value === level && previous?.[1] !== level) result.push(omega);
-    if (!previous || (value - level) * (previous[1] - level) >= 0) continue;
-    result.push(
-      previous[0] *
-        (omega / previous[0]) **
-          ((level - previous[1]) / (value - previous[1])),
-    );
+function contacts(points: Layer["points"], level: number) {
+  const result: { start: number; end: number; level: number }[] = [];
+  for (let i = 0; i < points.length - 1; i++) {
+    const [left, a] = points[i];
+    const [right, b] = points[i + 1];
+    const previous = result.at(-1);
+    if (a === level && b === level) {
+      if (previous?.end === left) previous.end = right;
+      else result.push({ start: left, end: right, level });
+    } else if ((a - level) * (b - level) <= 0) {
+      const w = a === level ? left : b === level ? right
+        : left * (right / left) ** ((level - a) / (b - a));
+      if (previous?.end !== w) result.push({ start: w, end: w, level });
+    }
   }
   return result;
 }
@@ -301,6 +317,9 @@ function build(model: Model): BodeExercise {
   const identified: BodeExercise["identified"] = [];
   const intervals: BodeExercise["intervals"] = [];
   const steps: Step[] = [];
+  const stages: BodeStage[] = [];
+  let view: BodeStage["view"] = "aportes";
+  let axis: BodeStage["phase"] = "mag";
   const add = (
     concept: string,
     prompt: string,
@@ -308,17 +327,11 @@ function build(model: Model): BodeExercise {
     hint: string,
     explanation: string,
     extra: Partial<Step> = {},
+    graphic: Partial<BodeStage> = {},
   ) => {
     const stage = steps.length;
-    steps.push({
-      id: `${id}.${stage + 1}`,
-      concept,
-      prompt,
-      answer,
-      hint,
-      explanation,
-      ...extra,
-    });
+    stages.push({ phase: axis, view, ...graphic });
+    steps.push({ id: `${id}.${stage + 1}`, concept, prompt, answer, hint, explanation, ...extra });
     return stage;
   };
   const line = (
@@ -328,509 +341,405 @@ function build(model: Model): BodeExercise {
     color: string,
     style: Layer["style"],
     points: Layer["points"],
-  ) => layers[axis].push([stage, { label, color, style, points }]);
-  const number = (value: number, unit = "", tolerance?: number) => ({
-    value,
-    unit,
-    tolerance,
-  });
-  const name = (i: number) => `Factor ${i + 1} · ${factors[i].label}`;
-  const finite = factors
-    .map((f) => f.frequency)
-    .filter((w) => w > 0)
-    .sort((a, b) => a - b);
-  const phaseLimits = [
-    ...new Set(finite.flatMap((w) => [w / 10, w, w * 10])),
-  ].sort((a, b) => a - b);
-  const magPoints: Layer["points"] = rows.map((r) => [r.omega, r.magnitude!]);
-  const phasePoints: Layer["points"] = rows.map((r) => [r.omega, r.phase!]);
+    factor?: string,
+  ) => layers[axis].push([stage, { label, color, style, points, factor }]);
+  const number = (value: number, unit = "", tolerance?: number) => ({ value, unit, tolerance });
+  const frequency = (value: number) => ({ value, unit: "rad/s", tolerance: 0.025, logarithmic: true });
+  const [lo, hi] = range;
+  const transitions = factors.flatMap((f) => f.transition ?? []);
+  const lastTransition = Math.max(...transitions);
+  // Allow the final horizontal phase segment to be drawn after the last transition.
+  const phaseHi = lastTransition < hi ? hi : lastTransition * 10;
+  const unique = (frequencies: number[], high = hi) =>
+    [...new Set([lo, ...frequencies.filter((w) => lo < w && w < high), high])].sort((a, b) => a - b);
+  const at = (omega: number) => manualValue(decomposition, omega);
+  const magnitudeBreaks = unique(factors.map((f) => f.frequency));
+  const phaseBreaks = unique(transitions, phaseHi);
+  const magPoints: Layer["points"] = magnitudeBreaks.map((w) => [w, at(w).magnitude!]);
+  const phasePoints: Layer["points"] = phaseBreaks.map((w) => [w, at(w).phase!]);
+  const describe = (f: typeof factors[number]) =>
+    f.order === 2
+      ? "Par de ceros complejos"
+      : `${f.kind === "pole" ? "Polo" : "Cero"} ${["", "simple", "doble", "triple"][f.multiplicity]}`;
+  const labelFor = (i: number) => `Factor ${i + 1} · ${describe(factors[i])}`;
+  const confirmedBreaks = new Set<number>();
+  const gainId = "gain";
   const normalized = add(
     "Normalización",
     "Extraé la constante de cada binomio. ¿Cuál es la ganancia normalizada?",
     number(gain),
     "Usá s + a = a(1 + s/a). Las constantes del denominador dividen.",
-    `G(s) = ${gain} × ${
-      factors
-        .filter((f) => f.kind === "zero")
-        .map((f) =>
-          f.order === 2
-            ? "(s²+s+1)"
-            : f.frequency
-              ? `(1+s/${f.frequency})^${f.multiplicity}`
-              : `s^${f.multiplicity}`,
-        )
-        .join(" · ") || "1"
-    } / [${
-      factors
-        .filter((f) => f.kind === "pole")
-        .map((f) =>
-          f.order === 2
-            ? "(s²+s+1)"
-            : f.frequency
-              ? `(1+s/${f.frequency})^${f.multiplicity}`
-              : `s^${f.multiplicity}`,
-        )
-        .join(" · ") || "1"
-    }].`,
+    `La ganancia normalizada es K = ${gain}. Conservá los factores en s para calcular los aportes.`,
+    {},
+    { factor: gainId, context: "Ganancia K" },
   );
-  identified.push({
-    stage: normalized,
-    label: "Ganancia K = " + gain,
-    color: factorColors[0],
-  });
+  identified.push({ stage: normalized, label: `Ganancia K = ${gain}`, color: factorColors[0] });
   const gainMag = add(
     "Ganancia",
     "¿Cuánto aporta la ganancia normalizada a la magnitud?",
     number(decomposition.gainDb, "dB"),
     "Calculá 20 log₁₀(K).",
-    "La ganancia constante aporta el mismo nivel a todas las frecuencias.",
+    "Una ganancia constante fija una recta horizontal.",
+    {},
+    { factor: gainId, context: "Ganancia K" },
   );
-  line(
-    "mag",
-    gainMag,
-    `Ganancia · ${decomposition.gainDb} dB`,
-    factorColors[0],
-    "factor",
-    rows.map((r) => [r.omega, decomposition.gainDb]),
-  );
+  line("mag", gainMag, `Ganancia · ${decomposition.gainDb} dB`, factorColors[0],
+    "factor", [[lo, decomposition.gainDb], [hi, decomposition.gainDb]], gainId);
+  line("mag", gainMag, "Ganancia · punto de referencia", factorColors[0],
+    "point", [[1, decomposition.gainDb]], gainId);
+
   factors.forEach((f, i) => {
-    const description =
-      f.order === 2
-        ? "Par de ceros complejos"
-        : `${f.kind === "pole" ? "Polo" : "Cero"} ${["", "simple", "doble", "triple"][f.multiplicity]}`;
+    const color = factorColors[i + 1];
+    const label = labelFor(i);
+    const active = { factor: f.id, context: `Factor ${i + 1}` };
     const identity = add(
       "Factores",
       `Identificá el factor ${f.order === 2 ? "s²+s+1" : f.frequency ? `asociado a s = −${f.frequency}` : "en el origen"}.`,
-      description,
-      "El numerador aporta ceros, el denominador polos. Contá las repeticiones.",
-      `${name(i)}. ${description}.`,
-      {
-        choices: [
-          "Polo simple",
-          "Polo doble",
-          "Polo triple",
-          "Cero simple",
-          "Cero doble",
-          "Cero triple",
-          ...(f.order === 2 ? ["Par de ceros complejos"] : []),
-        ],
-      },
+      describe(f),
+      "El numerador aporta ceros y el denominador aporta polos. Contá las repeticiones.",
+      `${label}.`,
+      { choices: ["Polo simple", "Polo doble", "Polo triple", "Cero simple", "Cero doble", "Cero triple",
+        ...(f.order === 2 ? ["Par de ceros complejos"] : [])] },
+      active,
     );
-    identified.push({
-      stage: identity,
-      label: `Factor ${i + 1} · ${description}`,
-      color: factorColors[i + 1],
-    });
-    const symbol = f.kind === "pole" ? "×" : "○";
-    const factorLabel =
-      symbol + " " + description + (f.frequency ? "" : " en el origen · ω = 0");
-    for (const axis of ["mag", "phase"] as const) {
-      const label =
-        axis === "mag"
-          ? (f.slope > 0 ? "+" : "") + f.slope + " dB/década"
-          : (f.frequency ? "0° → " : "") + f.phaseFinal + "°";
-      line(
-        axis,
-        identity,
-        factorLabel +
-          (f.frequency ? " · " + f.frequency + " rad/s" : "") +
-          " · " +
-          label,
-        factorColors[i + 1],
-        "factor",
-        rows.map((r) => [
-          r.omega,
-          axis === "mag" ? r.magnitudes[i] : r.phases[i]!,
-        ]),
-      );
-      const anchor = f.frequency || 1;
-      const value = manualValue(decomposition, anchor);
-      line(
-        axis,
-        identity,
-        factorLabel + (f.frequency ? " · " + f.frequency + " rad/s" : ""),
-        factorColors[i + 1],
-        f.kind,
-        [[anchor, axis === "mag" ? value.magnitudes[i] : value.phases[i]!]],
-      );
-    }
-    if (f.frequency) {
-      add(
+    identified.push({ stage: identity, label, color });
+
+    const anchor = f.frequency || 1;
+    if (f.frequency && !confirmedBreaks.has(f.frequency)) {
+      confirmedBreaks.add(f.frequency);
+      const stage = add(
         "Quiebre",
         `¿A qué frecuencia quiebra el factor ${i + 1}?`,
-        number(f.frequency, "rad/s", 0.055),
-        "Buscá la constante a en 1 + s/a.",
-        "El quiebre de magnitud ocurre en ω = a.",
-        {
-          answer: {
-            value: f.frequency,
-            unit: "rad/s",
-            tolerance: 0.055,
-            logarithmic: true,
-          },
-          pick: "frequency",
-        },
+        frequency(f.frequency),
+        f.order === 2 ? "Buscá ωn en la forma normalizada del cuadrático." : "Buscá a en 1 + s/a.",
+        "El quiebre será la referencia para magnitud y el centro de la transición de fase.",
+        { pick: "frequency" },
+        active,
       );
+      line("mag", stage, `${label} · quiebre`, color, "frequency", [[f.frequency, 0]], f.id);
     }
-    const slopeStage = add(
+    const known = { ...active, context: `${label} · ${f.frequency ? `quiebre en ${anchor} rad/s` : "en el origen"}` };
+    const slope = add(
       "Pendiente",
       `¿Qué pendiente aporta el factor ${i + 1} ${f.frequency ? "después del quiebre" : "en toda la banda"}?`,
       number(f.slope, "dB/década"),
       "Cada cero suma 20 y cada polo resta 20 dB/década.",
-      "Multiplicá por el orden del factor.",
+      `Pendiente individual confirmada de ${f.slope} dB/década.`,
+      {},
+      known,
     );
-    const anchor = Math.min(range[1], (f.frequency || range[0]) * Math.sqrt(10));
-    line("mag", slopeStage, (f.slope > 0 ? "+" : "") + f.slope + " dB/déc",
-      factorColors[i+1], "slope", [[anchor, manualValue(decomposition, anchor).magnitudes[i]]]);
-    const w = f.frequency ? f.frequency * 10 : range[0];
-    const magnitude = manualValue(decomposition, w).magnitudes[i];
-    const stage = add(
+    line("mag", slope, `${label} · ${f.slope} dB/década`, color, "slope", [], f.id);
+
+    const reference = add(
+      "Referencia de magnitud",
+      `¿Cuánto aporta el factor ${i + 1} en su referencia de ${anchor} rad/s?`,
+      number(at(anchor).magnitudes[i], "dB"),
+      f.frequency ? "La asíntota horizontal llega al quiebre." : "Evaluá la contribución en log₁₀(1).",
+      "Este punto ancla el trazado del factor.",
+      {},
+      known,
+    );
+    line("mag", reference, `${label} · referencia`, color, "point", [[anchor, at(anchor).magnitudes[i]]], f.id);
+    if (f.frequency) line("mag", reference, label, color, "factor", [[lo, 0], [anchor, 0]], f.id);
+
+    const next = anchor * 10;
+    const magnitude = add(
       "Magnitud individual",
-      `Calculá el aporte del factor ${i + 1} en ω = ${w} rad/s.`,
-      number(manualValue(decomposition, w).magnitudes[i], "dB"),
-      f.frequency
-        ? "En el quiebre aporta 0 dB. Una década después, el nivel cambia en una pendiente."
-        : "Para un factor en el origen, usá su pendiente por log₁₀(ω).",
-      `El punto confirma la recta individual del factor ${i + 1}.`,
+      `¿Cuánto aporta el factor ${i + 1} en ${next} rad/s, una década después de su referencia?`,
+      number(at(next).magnitudes[i], "dB"),
+      "Sumá una vez la pendiente al nivel de referencia.",
+      "Con el segundo punto queda definida la recta inclinada.",
+      {},
+      known,
     );
-    line(
-      "mag",
-      stage,
-      `${name(i)} · ${magnitude} dB a ${w} rad/s`,
-      factorColors[i + 1],
-      "marker",
-      [[w, magnitude]],
-    );
+    line("mag", magnitude, `${label} · ${at(next).magnitudes[i]} dB a ${next} rad/s`,
+      color, "point", [[next, at(next).magnitudes[i]]], f.id);
+    const trace = f.frequency ? [lo, anchor, hi] : [lo, hi];
+    line("mag", magnitude, label, color, "factor", trace.map((w) => [w, at(w).magnitudes[i]]), f.id);
   });
-  const initialMag = add(
-    "Magnitud inicial",
-    `Sumá los aportes de magnitud en ω = ${range[0]} rad/s.`,
-    number(magPoints[0][1], "dB"),
-    "Sumá la ganancia y el aporte de origen en dB.",
-    "Este punto ancla el primer tramo de la suma.",
-  );
-  line("mag", initialMag, "Inicio de magnitud", "#f8e6ae", "partial", [
-    magPoints[0],
-  ]);
-  const starts = [range[0], ...new Set(finite)];
-  starts.forEach((w, i) => {
-    const end = starts[i + 1] ?? range[1];
-    if (i > 0) {
-      const active = factors.filter((f) => f.frequency === w);
-      const index = factors.indexOf(active[0]);
-      if (active.length === 1)
-        add(
-          "Suma por intervalos",
-          `¿Qué factor cambia la pendiente en ω = ${w} rad/s?`,
-          `Factor ${index + 1}`,
-          "Compará ω con los quiebres de los factores finitos.",
-          "En este punto comienza el aporte de magnitud de ese factor.",
-          { choices: factors.map((_, j) => `Factor ${j + 1}`) },
-        );
-      add(
-        "Cambio de pendiente",
-        `¿En cuánto cambia la pendiente al pasar por ω = ${w} rad/s?`,
-        number(
-          active.reduce((sum, f) => sum + f.slope, 0),
-          "dB/década",
-        ),
-        "El cambio es el aporte del factor que se activa.",
-        "Conservá el signo de este incremento al actualizar la pendiente total.",
+
+  function buildSum(sumAxis: "mag" | "phase", points: Layer["points"]) {
+    axis = sumAxis;
+    view = "suma";
+    const isMag = axis === "mag";
+    const name = isMag ? "magnitud" : "fase";
+    const unit = isMag ? "dB" : "°";
+    const initial = add(
+      isMag ? "Magnitud inicial" : "Fase inicial total",
+      `Calculá la ${name} total inicial en ${lo} rad/s.`,
+      number(points[0][1], unit),
+      "Sumá los aportes individuales a esa frecuencia.",
+      "Este punto ancla el primer tramo de la suma.",
+    );
+    line(axis, initial, `Inicio de ${name}`, "#ff394b", "partial", points.slice(0, 1));
+    points.slice(1).forEach(([end, value], i) => {
+      const [start, previous] = points[i];
+      const slope = isMag
+        ? at(start).slope
+        : factors.reduce((total, f) => f.transition && f.transition[0] <= start && start < f.transition[1]
+          ? total + f.phaseFinal / 2 : total, 0);
+      const active: Partial<BodeStage> = { interval: [start, end] };
+      const slopeStage = add(
+        isMag ? "Pendiente total de magnitud" : "Pendiente total de fase",
+        `Calculá la pendiente total de ${name} entre ${start} y ${end} rad/s.`,
+        number(slope, `${unit}/década`),
+        isMag ? "Sumá las pendientes de todos los factores activos, incluidos los que comparten quiebre."
+          : "Sumá las pendientes de las transiciones activas en este tramo.",
+        `Pendiente total confirmada de ${slope} ${unit}/década.`,
+        {},
+        active,
       );
-    }
-    const slope = manualValue(decomposition, w).slope;
-    add(
-      "Suma por intervalos",
-      `Calculá la pendiente total de ${w} a ${end} rad/s.`,
-      number(slope, "dB/década"),
-      "Sumá las pendientes de los factores activos.",
-      "Los aportes de los factores ya activos se mantienen en la suma.",
-    );
-    const magnitude = manualValue(decomposition, end).magnitude!;
-    const stage = add(
-      "Continuidad",
-      `Calculá el nivel total en ω = ${end} rad/s al final de este tramo.`,
-      number(magnitude, "dB"),
-      "Usá M₂ = M₁ + m log₁₀(ω₂/ω₁).",
-      "La recta nueva comienza en el nivel que dejó el tramo anterior.",
-    );
-    intervals.push({ stage, start: w, end, slope, magnitude });
-    const final = i === starts.length - 1;
-    line(
-      "mag",
-      stage,
-      final ? "Magnitud total" : "Magnitud parcial",
-      "#f8e6ae",
-      final ? "total" : "partial",
-      [magPoints[0], ...intervals.map(({ end, magnitude }): [number, number] => [end, magnitude])],
-    );
-  });
-  const gainPhaseStage = add(
+      line(axis, slopeStage, `Tramo ${start}–${end} rad/s · ${slope} ${unit}/década`, "#ff394b", "slope", []);
+      const stage = add(
+        isMag ? "Continuidad de magnitud" : "Continuidad de fase",
+        `¿Qué ${name} total alcanzás en ${end} rad/s al terminar este tramo?`,
+        number(value, unit, 0.05),
+        "Sumá al valor confirmado al comienzo del tramo la pendiente por log₁₀(ωfinal/ωinicial).",
+        `La recta une el punto inicial de ${previous} ${unit} con ${Number(value.toFixed(2))} ${unit}.`,
+        {},
+        active,
+      );
+      intervals.push({ axis: sumAxis, stage, start, end, slope, value });
+      const final = i === points.length - 2;
+      line(axis, stage, `${isMag ? "Magnitud" : "Fase"} ${final ? "total" : "parcial"}`, "#ff394b",
+        final ? "total" : "partial", points.slice(0, i + 2));
+    });
+  }
+  buildSum("mag", magPoints);
+
+  axis = "phase";
+  view = "aportes";
+  const gainPhase = add(
     "Fase de ganancia",
     "¿Qué ángulo aporta la ganancia positiva?",
-    number(0, "°"),
+    number(decomposition.gainPhase, "°"),
     "Una constante real positiva queda sobre el eje real positivo.",
-    "Su aporte de fase es 0°.",
+    "La ganancia fija un aporte de fase constante.",
+    {},
+    { factor: gainId, context: "Ganancia K" },
   );
-  line(
-    "phase",
-    gainPhaseStage,
-    "Ganancia",
-    factorColors[0],
-    "factor",
-    rows.map((r) => [r.omega, 0]),
-  );
+  line("phase", gainPhase, "Ganancia", factorColors[0], "factor", [[lo, 0], [phaseHi, 0]], gainId);
+  line("phase", gainPhase, "Ganancia · punto de referencia", factorColors[0], "point", [[lo, 0]], gainId);
+
+  const confirmedTransitions = new Set<number>();
   factors.forEach((f, i) => {
-    if (f.frequency) {
-      const transition = [
-        [f.frequency / 10, "empieza"],
-        [f.frequency, "está en el centro"],
-        [f.frequency * 10, "termina"],
-      ] as const;
-      transition.forEach(([w, action], j) => {
-        const stage = add(
-          "Transición de fase",
-          `¿A qué frecuencia ${action} la transición del factor ${i + 1}?`,
-          { value: w, unit: "rad/s", logarithmic: true, tolerance: 0.055 },
-          "La transición abarca una década antes y una después de ωb.",
-          "Las tres referencias son ωb/10, ωb y 10ωb.",
-          { pick: "frequency" },
-        );
-        line(
-          "phase",
-          stage,
-          `${["Inicio", "Centro", "Fin"][j]} del factor ${i + 1}`,
-          factorColors[i + 1],
-          "frequency",
-          [[w, 0]],
-        );
-      });
-    }
-    const w = f.frequency || range[0];
-    let stage = add(
-      "Fase individual",
-      `¿Cuántos grados aporta el factor ${i + 1} en ω = ${w} rad/s?`,
-      number(manualValue(decomposition, w).phases[i]!, "°"),
-      f.frequency
-        ? "En el centro de transición el factor aporta la mitad de su ángulo final."
-        : "Cada integrador aporta −90°. Cada cero en origen aporta +90°.",
-      f.frequency
-        ? "El punto medio fija el aporte en ωb."
-        : "La fase en el origen es constante.",
-    );
-    const angle = manualValue(decomposition, w).phases[i]!;
-    line(
-      "phase",
-      stage,
-      `${name(i)} · ${angle}° a ${w} rad/s`,
-      factorColors[i + 1],
-      "marker",
-      [[w, angle]],
-    );
-    if (f.frequency) {
-      stage = add(
-        "Pendiente de fase",
-        `¿Cuál es la pendiente del factor ${i + 1} durante su transición?`,
-        number(f.phaseFinal / 2, "°/década"),
-        "Dividí el cambio total de ángulo por las dos décadas que dura la transición.",
-        "El signo indica si se acumula adelanto o atraso de fase.",
+    const color = factorColors[i + 1];
+    const label = labelFor(i);
+    const context = { factor: f.id, context: f.transition ? `${label} · centro en ${f.frequency} rad/s` : `${label} · en el origen` };
+    const valueAt = (w: number) => at(w).phases[i]!;
+    const point = (stage: number, w: number) =>
+      line("phase", stage, `${label} · ${valueAt(w)}° a ${w} rad/s`, color, "point", [[w, valueAt(w)]], f.id);
+    const trace = (stage: number, frequencies: number[]) =>
+      line("phase", stage, label, color, "factor", frequencies.map((w) => [w, valueAt(w)]), f.id);
+    if (!f.transition) {
+      const origin = add(
+        "Fase individual",
+        `¿Qué fase constante aporta el factor ${i + 1} en el origen?`,
+        number(valueAt(lo), "°"),
+        "Cada integrador aporta −90° y cada cero en el origen aporta +90°.",
+        "Este factor fija una recta horizontal de fase.",
+        {},
+        context,
       );
+      point(origin, lo);
+      trace(origin, [lo, phaseHi]);
+      return;
     }
-  });
-  [
-    range[0],
-    ...phaseLimits.filter((w) => w > range[0] && w < range[1]),
-    range[1],
-  ].forEach((w, i, points) => {
-    const stage = add(
-      "Suma de fase",
-      `Sumá los ángulos en ω = ${w} rad/s.`,
-      number(manualValue(decomposition, w).phase!, "°"),
-      "Sumá el aporte en origen y la fracción activa de cada transición.",
-      "La rama continua conserva la suma algebraica de los ángulos.",
+
+    const [first, last] = f.transition;
+    const known = confirmedTransitions.has(f.frequency);
+    const transition = (w: number, beginning: boolean) => {
+      const stage = add(
+        "Transición de fase",
+        `¿En qué frecuencia ${beginning ? "empieza" : "termina"} la transición del factor ${i + 1}?`,
+        frequency(w),
+        beginning ? "Tomá una década por debajo del centro." : "Tomá una década por encima del centro.",
+        beginning ? "Quedó ubicada la frecuencia inicial de transición." : "Quedó ubicada la frecuencia final de transición.",
+        { pick: "frequency" },
+        context,
+      );
+      line("phase", stage, `${label} · ${beginning ? "inicio" : "fin"} de transición`, color, "frequency", [[w, 0]], f.id);
+    };
+    if (!known) transition(first, true);
+    const firstStage = add(
+      "Fase inicial individual",
+      `¿Qué ángulo tiene el factor ${i + 1} al empezar su transición, en ${first} rad/s?`,
+      number(valueAt(first), "°"),
+      "Leé el nivel de la asíntota de baja frecuencia del factor.",
+      "Este ángulo fija el comienzo de la recta de transición.",
+      {},
+      context,
     );
-    const final = i === points.length - 1;
-    line(
-      "phase",
-      stage,
-      final ? "Fase total" : "Fase parcial",
-      "#f8e6ae",
-      final ? "total" : "partial",
-      points.slice(0, i + 1).map(omega => [omega, manualValue(decomposition, omega).phase!]),
+    point(firstStage, first);
+    trace(firstStage, [lo, first]);
+    const slopeStage = add(
+      "Pendiente de fase individual",
+      `¿Qué pendiente tiene el factor ${i + 1} durante su transición?`,
+      number(f.phaseFinal / 2, "°/década"),
+      "Dividí el cambio total de ángulo por dos décadas.",
+      `Pendiente individual confirmada de ${f.phaseFinal / 2} °/década.`,
+      {},
+      context,
     );
+    line("phase", slopeStage, `${label} · ${f.phaseFinal / 2} °/década`, color, "slope", [], f.id);
+    const center = add(
+      "Fase en el centro",
+      `¿Qué ángulo aporta el factor ${i + 1} en el centro, a ${f.frequency} rad/s?`,
+      number(valueAt(f.frequency), "°"),
+      "Avanzá una década desde el ángulo inicial con la pendiente confirmada.",
+      "El punto central confirma la primera mitad de la recta de transición.",
+      {},
+      context,
+    );
+    point(center, f.frequency);
+    trace(center, [lo, first, f.frequency]);
+    if (!known) transition(last, false);
+    const final = add(
+      "Fase final individual",
+      `¿Qué ángulo alcanza el factor ${i + 1} al terminar su transición, en ${last} rad/s?`,
+      number(valueAt(last), "°"),
+      "Avanzá otra década con la misma pendiente.",
+      "Desde este punto la fase individual permanece constante.",
+      {},
+      context,
+    );
+    point(final, last);
+    trace(final, [lo, first, f.frequency, last, phaseHi]);
+    confirmedTransitions.add(f.frequency);
   });
+  buildSum("phase", phasePoints);
   function margins(exact: boolean) {
-    const origin = exact ? "exacto" : "por rectas";
-    const gc = exact
-      ? (model.exactGainCrossings ?? []).map((w) => model.partial ? refineCrossing(model, w, "magnitude", 0) : w)
-      : crossings(magPoints, 0);
-    const pc = exact
-      ? (model.exactPhaseCrossings ?? []).map((w) => model.partial ? refineCrossing(model, w, "phase", -180) : w)
-      : crossings(phasePoints, -180);
-    const response = (w: number) =>
-      exact ? exactValue(model, w) : manualValue(decomposition, w);
-    for (const [axis, frequencies] of [
-      ["mag", gc],
-      ["phase", pc],
-    ] as const) {
-      const isGain = axis === "mag";
-      const target = isGain ? "0 dB" : "−180°";
-      if (!frequencies.length) {
+    const method = exact ? "exacto" : "por rectas";
+    const response = (w: number) => exact ? exactValue(model, w) : at(w);
+    const exactContacts = (frequencies: number[], axis: "magnitude" | "phase", level: number) =>
+      frequencies.map((seed) => {
+        const w = model.partial ? refineCrossing(model, seed, axis, level) : seed;
+        return { start: w, end: w, level };
+      });
+    const levels = [-180, 180]; // Las ramas continuas de este banco van de −270° a +180°.
+    const gainContacts = exact
+      ? exactContacts(model.exactGainCrossings ?? [], "magnitude", 0)
+      : contacts(magPoints, 0);
+    const phaseContacts = exact
+      ? exactContacts(model.exactPhaseCrossings ?? [], "phase", -180)
+      : levels.flatMap((level) => contacts(phasePoints, level)).sort((a, b) => a.start - b.start);
+    for (const [side, events] of [["mag", gainContacts], ["phase", phaseContacts]] as const) {
+      const isGain = side === "mag";
+      const graphic = { phase: side, reading: true };
+      if (!events.length) {
         add(
           "Cruces",
-          `¿Existe un cruce ${origin} de ${target} a frecuencia finita?`,
+          `¿Cuántos encuentros ${method === "exacto" ? "exactos" : "por rectas"} hay con ${isGain ? "0 dB" : "±180°"} a frecuencia finita?`,
           "Ninguno",
           "Un límite al infinito no corresponde a una frecuencia finita.",
-          isGain ? "La magnitud no cambia de lado alrededor de 0 dB." :
-            "Con la convención habitual, la ausencia de cruce de fase implica MG infinito.",
-          { choices: ["Ninguno", "Un cruce", "Dos cruces"] },
+          isGain ? "No hay frecuencia de 0 dB para medir MF." : "Sin cruce de fase a frecuencia finita, el MG es infinito.",
+          { choices: ["Ninguno", "Un encuentro", "Dos encuentros"] },
+          graphic,
         );
-        if (model.partial && exact && !isGain) {
-          add("Márgenes", "¿Cuál es el MG exacto?", "Infinito",
-            "Buscá un cruce finito con el semieje real negativo.",
-            "Sin ese cruce, el margen de ganancia es infinito.",
-            { choices: ["Infinito", "0 dB", "−∞ dB"] });
-        }
       }
-      frequencies.forEach((w, i) => {
-        const direction = isGain
-          ? response(w * 1.002).magnitude! > response(w / 1.002).magnitude!
-            ? "ascendente"
-            : "descendente"
-          : "";
+      events.forEach(({ start, end, level }, i) => {
+        const target = isGain ? "0 dB" : `${level > 0 ? "+" : "−"}180°`;
+        const ordinal = ["primer", "segundo", "tercer"][i];
+        const plateau = start < end;
+        const leading = plateau && start === lo;
+        const trailing = plateau && end === (isGain ? hi : phaseHi);
+        const w = leading ? end : start;
+        const shortW = Number(w.toPrecision(5));
+        const description = plateau ? `meseta en ${target}` : `${ordinal} encuentro ${method} con ${target}`;
         const stage = add(
           "Cruces",
-          `Ubicá el ${i === 0 ? "primer" : "segundo"} encuentro ${origin} con ${target}. Ingresá ω en rad/s.`,
-          {
-            value: w,
-            unit: "rad/s",
-            logarithmic: true,
-            tolerance: exact ? 0.005 : 0.065,
-          },
-          isGain
-            ? "Buscá dónde la magnitud toma 0 dB."
-            : "Buscá la primera frecuencia donde la fase toma −180°.",
-          `El marcador señala la misma frecuencia en los dos gráficos.${direction && !(model.partial && exact && gc.length > 1) ? " El cruce de magnitud es " + direction + "." : ""}`,
+          plateau
+            ? `La recta de ${isGain ? "magnitud" : "fase"} coincide con ${target} en un tramo. ¿A qué frecuencia ${leading ? "termina" : "empieza"} esa meseta?`
+            : `Ubicá el ${description}. Ingresá ω en rad/s.`,
+          { ...frequency(w), tolerance: exact ? 0.005 : 0.045 },
+          plateau ? "Buscá el borde de la meseta donde la recta deja de coincidir con el nivel o empieza a hacerlo."
+            : `Buscá dónde el gráfico alcanza ${target}.`,
+          plateau
+            ? leading ? `La meseta se extiende desde frecuencias positivas arbitrariamente bajas hasta ${shortW} rad/s.`
+              : trailing ? `La meseta comienza en ${shortW} rad/s y continúa al aumentar ω.`
+                : `La meseta se extiende de ${shortW} a ${Number(end.toPrecision(5))} rad/s.`
+            : "Esa frecuencia se puede trasladar al otro gráfico para leer el margen.",
           { pick: "frequency" },
+          graphic,
         );
         const value = response(w);
-        line(
-          "mag",
-          stage,
-          `Cruce a ${Number(w.toPrecision(5))} rad/s`,
-          "#fff",
-          "marker",
-          [[w, value.magnitude!]],
-        );
-        line(
-          "phase",
-          stage,
-          `Cruce a ${Number(w.toPrecision(5))} rad/s`,
-          "#fff",
-          "marker",
-          [[w, value.phase!]],
-        );
+        for (const targetAxis of ["mag", "phase"] as const) {
+          line(targetAxis, stage, `${description} · ${shortW} rad/s`, "#fff", "marker",
+            [[w, targetAxis === "mag" ? value.magnitude! : value.phase!]]);
+        }
         add(
           "Lectura de márgenes",
-          `Leé o calculá ${isGain ? "la fase" : "la magnitud"} ${exact ? "exacta" : "por rectas"} en ω ≈ ${Number(w.toPrecision(5))} rad/s.`,
-          number(
-            isGain ? value.phase! : value.magnitude!,
-            isGain ? "°" : "dB",
-            exact ? 0.15 : 2,
-          ),
+          `Leé o calculá la ${isGain ? "fase" : "magnitud"} ${exact ? "exacta" : "por rectas"} en ω ≈ ${shortW} rad/s.`,
+          number(isGain ? value.phase! : value.magnitude!, isGain ? "°" : "dB", exact ? 0.15 : 2),
           "Usá la misma frecuencia en el otro gráfico.",
           "La lectura se hace sobre el eje vertical del segundo gráfico.",
           {
-            examPrompt: `Calculá ${isGain ? "la fase" : "la magnitud"} ${exact ? "exacta" : "por rectas"} a la frecuencia que ingresaste en el paso anterior.`,
-            gradeFromPrevious: (entered) =>
-              entered > 0
-                ? isGain
-                  ? response(entered).phase!
-                  : response(entered).magnitude!
-                : NaN,
+            examPrompt: `Leé o calculá la ${isGain ? "fase" : "magnitud"} ${exact ? "exacta" : "por rectas"} a la frecuencia que ingresaste en el paso anterior (${description}).`,
+            gradeFromPrevious: (entered) => entered > 0
+              ? isGain ? response(entered).phase! : response(entered).magnitude!
+              : NaN,
           },
+          { phase: isGain ? "phase" : "mag", reading: true },
         );
+        const margin = isGain ? phaseMargin(value.phase!) : -value.magnitude!;
         add(
           "Márgenes",
-          `Calculá el ${isGain ? "MF firmado entre −180° y 180°" : "MG (−M)"} en ese cruce ${origin}.`,
-          number(
-            isGain ? phaseMargin(value.phase!) : -value.magnitude!,
-            isGain ? "°" : "dB",
-            exact ? 0.15 : 2,
-          ),
-          isGain
-            ? "Sumá 180° a la fase y reducí el resultado módulo 360° al intervalo [−180°, 180°)."
-            : "Cambiá el signo de la magnitud en el cruce de fase.",
-          `El resultado corresponde al cruce en ω ≈ ${Number(w.toPrecision(5))} rad/s.`,
+          plateau
+            ? `Calculá el ${isGain ? "MF" : "MG"} en el borde de la ${description}.`
+            : `Calculá el ${isGain ? "MF firmado" : "MG"} para el ${description}.`,
+          number(margin, isGain ? "°" : "dB", exact ? 0.15 : 2),
+          isGain ? "Sumá 180° a la fase y expresá el resultado entre −180° y +180°."
+            : "Cambiá el signo de la magnitud en el encuentro de fase.",
+          plateau && !isGain
+            ? `En este borde se obtiene el MG mínimo de la meseta, ${Number(margin.toFixed(2))} dB. A lo largo de la meseta el MG depende de la frecuencia. Contrastá este contacto con la curva exacta.`
+            : `El margen corresponde al encuentro en ω ≈ ${shortW} rad/s.`,
           { gradeFromPrevious: isGain ? phaseMargin : (entered) => -entered },
+          { phase: isGain ? "phase" : "mag", reading: true },
         );
-        if (model.partial && exact && isGain && gc.length > 1) {
-          add("Sentido del cruce", "¿En qué sentido atraviesa la magnitud el nivel de 0 dB?",
-            direction === "ascendente" ? "Ascendente" : "Descendente",
-            "Compará la magnitud inmediatamente antes y después de la frecuencia de cruce.",
-            direction === "ascendente"
-              ? "La magnitud pasa de negativa a positiva en dB."
-              : "La magnitud pasa de positiva a negativa en dB.",
-            { choices: ["Ascendente", "Descendente"] });
+        if (isGain && gainContacts.length > 1 && !plateau) {
+          const ascending = response(w * 1.002).magnitude! > response(w / 1.002).magnitude!;
+          add(
+            "Sentido del cruce",
+            `¿En qué sentido atraviesa 0 dB la magnitud en el ${description}?`,
+            ascending ? "Ascendente" : "Descendente",
+            "Compará la magnitud antes y después de la frecuencia de encuentro.",
+            ascending ? "La magnitud pasa de negativa a positiva en dB." : "La magnitud pasa de positiva a negativa en dB.",
+            { choices: ["Ascendente", "Descendente"] },
+            graphic,
+          );
         }
       });
     }
   }
-  const exercise: BodeExercise = {
-    id,
-    page,
-    formula: (model.partial ? "L(s) = " : model.stability ? "G(s) = " : "GH(s) = ") + formula,
-    partial: model.partial,
-    range,
-    decomposition,
-    steps,
-    layers,
-    identified,
-    intervals,
-    topic: "Bode directo",
-    prompt:
-      "Trazá las contribuciones de magnitud y fase. Hallá los márgenes de fase y de ganancia.",
-    note: model.interpretation,
-  };
-  if (!model.stability) {
-    exercise.prompt =
-      "Trazá cada contribución y sumá las rectas de magnitud y fase.";
-    return exercise;
-  }
+
   margins(false);
+  const requiredCount = steps.length;
   const exactStage = add(
     "Modelo exacto",
-    "¿Qué expresión permite contrastar las rectas con la transferencia exacta?",
-    model.partial ? "L(jω)" : "G(jω)",
-    "Evaluá sobre el eje imaginario.",
+    "¿En qué eje se evalúa la transferencia para construir el Bode exacto?",
+    "Eje imaginario: s = jω",
+    "La respuesta en frecuencia se obtiene evaluando la variable compleja a lo largo de un eje.",
     "Evaluá 20 log₁₀|L(jω)| y sumá los argumentos de sus factores.",
-    { choices: model.partial ? ["L(jω)", "L(ω)", "L(0)"] : ["G(jω)", "G(ω)", "G(0)"] },
+    { choices: ["Eje imaginario: s = jω", "Eje real: s = ω", "Solo en el origen: s = 0"] },
+    { phase: "mag", reading: true },
   );
-  const exactRows = Array.from(
-    { length: 321 },
-    (_, i) => range[0] * (range[1] / range[0]) ** (i / 320),
-  ).map((w) => [w, exactValue(model, w)] as const);
-  line(
-    "mag",
-    exactStage,
-    "Magnitud exacta",
-    "#ff9c77",
-    "exact",
-    exactRows.map(([w, v]) => [w, v.magnitude]),
-  );
-  line(
-    "phase",
-    exactStage,
-    "Fase exacta",
-    "#ff9c77",
-    "exact",
-    exactRows.map(([w, v]) => [w, v.phase]),
-  );
+  const exactFrequencies = unique([
+    ...rows.map(({ omega }) => omega),
+    ...(model.exactGainCrossings ?? []),
+    ...(model.exactPhaseCrossings ?? []),
+    ...Array.from({ length: 321 }, (_, i) => lo * (phaseHi / lo) ** (i / 320)),
+  ], phaseHi);
+  const exactRows = exactFrequencies.map((w) => [w, exactValue(model, w)] as const);
+  line("mag", exactStage, "Magnitud exacta", "#ff9c77", "exact",
+    exactRows.filter(([w]) => w <= hi).map(([w, v]) => [w, v.magnitude]));
+  line("phase", exactStage, "Fase exacta", "#ff9c77", "exact",
+    exactRows.map(([w, v]) => [w, v.phase]));
   if (id === "P3.5") {
-    add("Factor cuadrático", "¿Cuántos dB aporta solo s²+s+1 a ω=1 rad/s?",
-      number(0, "dB", 0.15), "Sustituí s=j en el numerador.", "El factor vale j y su módulo es 1.");
-    add("Factor cuadrático de fase", "¿Cuál es su fase exacta a ω=1 rad/s?",
-      number(90, "°", 0.15), "Ubicá j en el plano complejo.", "El semieje imaginario positivo tiene argumento +90°.");
+    add("Factor cuadrático", "¿Cuántos dB aporta solo s²+s+1 a ω = 1 rad/s?",
+      number(0, "dB", 0.15), "Sustituí s = j en el numerador.", "El factor vale j y su módulo es 1.");
+    add("Factor cuadrático de fase", "¿Cuál es su fase exacta a ω = 1 rad/s?",
+      number(90, "°", 0.15), "Ubicá j en el plano complejo.", "El semieje imaginario positivo tiene argumento +90°.",
+      {}, { phase: "phase" });
   }
   margins(true);
   add(
@@ -847,17 +756,32 @@ function build(model: Model): BodeExercise {
       ],
     },
   );
-  add(
+  if (model.stability) add(
     "Estabilidad",
-    model.partial
-      ? "Si L=N/D es el lazo abierto, ¿cómo resulta el cierre negativo al analizar D+N?"
-      : "Si G=N/D es el lazo de una realimentación unitaria negativa, ¿cómo resulta el cierre al analizar D+N?",
+    "Para el cierre con realimentación unitaria negativa, ¿qué estabilidad obtenés al analizar D+N?",
     model.stability,
-    "Usá el criterio de Routh sobre D+N para comprobarlo. Considerá el sentido de cada cruce.",
+    "Aplicá Routh al denominador del cierre y contá sus raíces en el semiplano derecho.",
     model.interpretation,
     { choices: ["Estable", "Inestable", "Marginal"] },
   );
-  return exercise;
+  return {
+    id,
+    page,
+    formula: (model.partial ? "L(s) = " : id === "B6" ? "GH(s) = " : "G(s) = ") + formula,
+    partial: model.partial,
+    range,
+    phaseRange: [lo, phaseHi],
+    decomposition,
+    steps: steps.slice(0, requiredCount),
+    advancedSteps: steps.slice(requiredCount),
+    stages,
+    layers,
+    identified,
+    intervals,
+    topic: "Bode directo",
+    prompt: "Construí los aportes y la suma por rectas de magnitud y fase. Usá esos gráficos para hallar MF y MG.",
+    note: "Las rectas aproximan los márgenes. Pueden desplazar un cruce, generar mesetas artificiales o dar un margen nulo. El signo de un margen aislado no alcanza para verificar estabilidad con varios cruces.",
+  };
 }
 
 export const bodeExercises = models.map(build);

@@ -36,15 +36,21 @@ describe("tutor", () => {
     }
   });
 
-  it("reveals B2 corner symbols and slopes at their own steps", () => {
+  it("reveals B2 quiebres, reference points and slopes only when confirmed", () => {
     const b2 = bodeExercises[1];
-    const labels = (concept: string) => b2.layers.mag
-      .filter(([stage]) => b2.steps[stage].concept === concept)
-      .map(([, layer]) => layer.label);
-    expect(labels("Factores")).toContain("× Polo doble · 1 rad/s");
-    expect(labels("Factores")).toContain("○ Cero simple · 10 rad/s");
-    expect(labels("Factores").join(" ")).toContain("-40 dB/década");
-    expect(labels("Factores").join(" ")).toContain("+20 dB/década");
+    const layers = (concept: string) => b2.layers.mag
+      .filter(([stage]) => b2.steps[stage]?.concept === concept)
+      .map(([, layer]) => layer);
+    expect(layers("Factores")).toEqual([]);
+    expect(layers("Quiebre").map((layer) => layer.points[0][0])).toEqual([1, 10, 100]);
+    expect(layers("Pendiente").map((layer) => layer.label)).toEqual([
+      "Factor 1 · Cero simple · 20 dB/década",
+      "Factor 2 · Polo doble · -40 dB/década",
+      "Factor 3 · Cero simple · 20 dB/década",
+      "Factor 4 · Polo doble · -40 dB/década",
+    ]);
+    expect(layers("Referencia de magnitud").filter((l) => l.style === "point")).toHaveLength(4);
+    expect(layers("Magnitud individual").filter((l) => l.style === "point")).toHaveLength(4);
   });
 
   it("sums the seven guide frequencies in the complex-zero example", () => {
@@ -106,8 +112,8 @@ describe("tutor", () => {
       phase: -225,
     });
     const finite = (exercise: typeof b1, quantity: string) =>
-      exercise.steps.filter((s) =>
-        s.prompt.includes("encuentro exacto con " + quantity),
+      exercise.advancedSteps.filter((s) =>
+        s.pick === "frequency" && s.prompt.includes("encuentro exacto con " + quantity),
       );
     expect(finite(b1, "−180°")[0].answer).toMatchObject({
       value: Math.sqrt(1e5),
@@ -242,22 +248,24 @@ describe("tutor", () => {
     expect(accepts(comparator, "1,2")).toBe(false);
   });
 
-  it("compares signed exact Bode margins with the handout references", () => {
-    const values = [[54.90, 21.74], [-19.34, -13.56], [-21.88, 21.88], [-62.87, -34.07], [19.99]];
-    values.forEach((expected, index) => {
-      const exercise = bodeExercises.find((e) => e.id === "P3." + (index + 1))!;
-      const exactStart = exercise.steps.findIndex((step) => step.concept === "Modelo exacto");
-      const margins = exercise.steps.slice(exactStart).filter((step) =>
-        step.concept === "Márgenes" && typeof step.answer === "object");
-      expect(margins).toHaveLength(expected.length);
-      margins.forEach((step, i) => {
-        expect(accepts(step, String(expected[i])), step.id).toBe(true);
-        expect(accepts(step, String(expected[i] + 0.3)), step.id).toBe(false);
-      });
-    });
+  it("keeps exact questions beyond the required graph and dry-runs both routes", () => {
+    for (const exercise of bodeExercises) {
+      expect(exercise.steps.some((step) => step.concept === "Modelo exacto")).toBe(false);
+      expect(exercise.advancedSteps[0].concept).toBe("Modelo exacto");
+      expect(exercise.stages).toHaveLength(exercise.steps.length + exercise.advancedSteps.length);
+      const steps = [...exercise.steps, ...exercise.advancedSteps];
+      let attempt = start(exercise.id, "Intermedio");
+      for (const step of steps) {
+        expect(accepts(step, display(step.answer)), step.id).toBe(true);
+        attempt = submit(attempt, steps, display(step.answer));
+      }
+      expect(attempt.complete, exercise.id).toBe(true);
+    }
     const p33 = bodeExercises.find((e) => e.id === "P3.3")!;
-    const directions = p33.steps.filter((step) => step.concept === "Sentido del cruce");
-    expect(directions.map((step) => step.answer)).toEqual(["Ascendente", "Descendente"]);
+    for (const steps of [p33.steps, p33.advancedSteps]) {
+      const directions = steps.filter((step) => step.concept === "Sentido del cruce");
+      expect(directions.map((step) => step.answer)).toEqual(["Ascendente", "Descendente"]);
+    }
     const p35 = bodeExercises.find((e) => e.id === "P3.5")!;
     const [magnitude, phase] = (["mag", "phase"] as const).map((axis) => {
       const curve = p35.layers[axis].find(([, layer]) => layer.style === "exact")![1];
@@ -272,6 +280,53 @@ describe("tutor", () => {
     const [w, angle] = phase;
     expect(angle).toBeCloseTo((Math.atan2(w, 1 - w ** 2) - Math.PI / 2 -
       Math.atan(w / 10) - Math.atan(w / 100) - Math.atan(w / 1000)) * 180 / Math.PI, 9);
+  });
+
+  it("checks interval endpoints, continuity and both margins across the audited Bode bank", () => {
+    // Independent reference values from the polynomials and hand-built tables in docs/AUDITORIA_TUTOR_BODE.md.
+    const references = [
+      ["B1", [-20, -40, -60], [0, -45, -90, -45, 0], [90, 60], [89.37, 60.83]],
+      ["B2", [20, -20, 0, -40], [0, -90, -45, -45, -90, 0], [-90, 0, 0], [-90.11, 11.02]],
+      ["B3", [-20, 0, -40], [0, 45, -45, -90, 0], [90, 60], [94.59]],
+      ["B4", [-60, -40, -20, 0], [0, 45, 90, 90, 45, 0], [-75, 60], [-76.38, 58.26]],
+      ["B5", [40, 20, 0, -20], [0, -45, -90, -90, -45, 0], [-22.5, 90, 20], [-20.01, 90.64]],
+      ["B6", [-20, 0, -20, -40, -60], [0, 45, 0, -90, -90, -45, 0], [45, 20], [54.91, 21.74]],
+      ["P3.1", [0, -20, -40, -60], [0, -45, -90, -90, -45, 0], [45, 20], [54.90, 21.74]],
+      ["P3.2", [-20, -40, -60], [0, -45, -90, -45, 0], [-31.45, -13.98], [-19.34, -13.56]],
+      ["P3.3", [40, 20, -20, -40], [0, -45, -135, -135, -45, 0], [-22.5, 22.5, 20, 20], [-21.88, 21.88]],
+      ["P3.4", [0, -20, -40, -60], [0, -45, -90, -135, -90, -45, 0], [-64.52, -35.34], [-62.87, -34.07]],
+      ["P3.5", [-20, 20, 0, -20, -40], [0, 90, 45, -90, -90, -45, 0], [22.5, 20], [19.99]],
+    ] as const;
+    for (const [id, magnitudeSlopes, phaseSlopes, lineMargins, exactMargins] of references) {
+      const exercise = bodeExercises.find((e) => e.id === id)!;
+      for (const [axis, expected] of [["mag", magnitudeSlopes], ["phase", phaseSlopes]] as const) {
+        const intervals = exercise.intervals.filter((row) => row.axis === axis);
+        expect(intervals.map((row) => row.slope), id + axis).toEqual(expected);
+        const final = exercise.layers[axis].find(([, layer]) => layer.style === "total")![1];
+        expect(final.points).toHaveLength(intervals.length + 1);
+        for (const [index, row] of intervals.entries()) {
+          const [start, initial] = final.points[index];
+          expect(start).toBe(row.start);
+          expect(final.points[index + 1]).toEqual([row.end, row.value]);
+          expect(initial + row.slope * Math.log10(row.end / start)).toBeCloseTo(row.value, 8);
+          expect(exercise.layers[axis].find(([stage, layer]) =>
+            stage === row.stage && ["partial", "total"].includes(layer.style))?.[1].points).toEqual(
+            final.points.slice(0, index + 2),
+          );
+        }
+      }
+      for (const [steps, expected] of [[exercise.steps, lineMargins], [exercise.advancedSteps, exactMargins]] as const) {
+        const margins = steps.filter((step) => step.concept === "Márgenes");
+        expect(margins, id).toHaveLength(expected.length);
+        margins.forEach((step, index) => {
+          if (typeof step.answer === "string") throw new Error(step.id);
+          expect(step.answer.value, step.id).toBeCloseTo(expected[index], 2);
+        });
+      }
+    }
+    const b6 = bodeExercises.find((e) => e.id === "B6")!;
+    expect(b6.steps.filter((step) => step.concept === "Quiebre" && accepts(step, "1"))).toHaveLength(1);
+    expect(b6.steps.filter((step) => step.concept === "Transición de fase" && accepts(step, "0.1"))).toHaveLength(1);
   });
 });
 
